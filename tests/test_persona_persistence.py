@@ -278,7 +278,7 @@ class TestPersonaEditsAreTargeted(unittest.IsolatedAsyncioTestCase):
 
     async def _run(self, command, *args, **kwargs) -> None:
         with patch_bot(self.fake_bot), \
-                patch("features.ai_commands.member_has_perms", return_value=True):
+                patch("features.ai_commands.group.member_has_perms", return_value=True):
             try:
                 await command.callback(self.ctx, *args, **kwargs)
             except PyMongoError:
