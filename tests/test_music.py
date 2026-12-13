@@ -737,10 +737,10 @@ class TestWarpMemory(unittest.TestCase):
 
         order = []
         cog, _ = self._cog({"since": _time.time() - 60})
-        with patch("cogs.music.warp.mode", return_value="auto"), \
-                patch("cogs.music.warp.available", return_value=True), \
-                patch("cogs.music.start_warp_early", side_effect=lambda: order.append("warp") or True), \
-                patch("cogs.music.warm_up", side_effect=lambda: order.append("warm")), \
+        with patch("cogs.music.cog.warp.mode", return_value="auto"), \
+                patch("cogs.music.cog.warp.available", return_value=True), \
+                patch("cogs.music.cog.start_warp_early", side_effect=lambda: order.append("warp") or True), \
+                patch("cogs.music.cog.warm_up", side_effect=lambda: order.append("warm")), \
                 self.assertLogs("debt-collector.music", "INFO"):
             cog.boot_youtube(True)
         self.assertEqual(order, ["warp", "warm"])
@@ -756,10 +756,10 @@ class TestWarpMemory(unittest.TestCase):
         ):
             with self.subTest(record=record, mode=mode, available=available):
                 cog, _ = self._cog(record)
-                with patch("cogs.music.warp.mode", return_value=mode), \
-                        patch("cogs.music.warp.available", return_value=available), \
-                        patch("cogs.music.start_warp_early") as early, \
-                        patch("cogs.music.warm_up") as warm:
+                with patch("cogs.music.cog.warp.mode", return_value=mode), \
+                        patch("cogs.music.cog.warp.available", return_value=available), \
+                        patch("cogs.music.cog.start_warp_early") as early, \
+                        patch("cogs.music.cog.warm_up") as warm:
                     cog.boot_youtube(True)
                 early.assert_not_called()
                 warm.assert_called_once()
@@ -768,10 +768,10 @@ class TestWarpMemory(unittest.TestCase):
         import time as _time
 
         cog, _ = self._cog({"since": _time.time()})
-        with patch("cogs.music.warp.mode", return_value="auto"), \
-                patch("cogs.music.warp.available", return_value=True), \
-                patch("cogs.music.start_warp_early", return_value=False), \
-                patch("cogs.music.warm_up") as warm, \
+        with patch("cogs.music.cog.warp.mode", return_value="auto"), \
+                patch("cogs.music.cog.warp.available", return_value=True), \
+                patch("cogs.music.cog.start_warp_early", return_value=False), \
+                patch("cogs.music.cog.warm_up") as warm, \
                 self.assertLogs("debt-collector.music", "WARNING"):
             cog.boot_youtube(True)
         warm.assert_called_once()
@@ -962,7 +962,7 @@ class TestGuildPlayer(unittest.IsolatedAsyncioTestCase):
             return StreamInfo(url="https://example.invalid/audio", duration=track.duration)
 
         patches = [
-            patch("cogs.music.resolve_stream", side_effect=fake_resolve),
+            patch("cogs.music.player.resolve_stream", side_effect=fake_resolve),
             patch.object(GuildPlayer, "_build_source", lambda self_, stream, pos: object()),
             # `voice` normally reads guild.voice_client; point it at the fake instead.
             patch.object(GuildPlayer, "voice", property(lambda self_: self.vc)),
@@ -1055,7 +1055,7 @@ class TestGuildPlayer(unittest.IsolatedAsyncioTestCase):
         await self.player.ensure_playing()
         # Each track ends immediately (position ~0s on a 100s track), is restarted once
         # through other clients, dies again, and only then counts as a failure.
-        with patch("cogs.music.stream_failed") as demote:
+        with patch("cogs.music.player.stream_failed") as demote:
             for expected_plays in (2, 3, 4, 5, 6):
                 self.vc.finish_naturally()
                 await self.until(lambda n=expected_plays: self.vc.play_calls == n)
@@ -1070,7 +1070,7 @@ class TestGuildPlayer(unittest.IsolatedAsyncioTestCase):
     async def test_normal_length_playback_resets_the_failure_count(self):
         self.player.queue.add_many([make_track(f"t{i}") for i in range(4)])
         await self.player.ensure_playing()
-        with patch("cogs.music.stream_failed"):
+        with patch("cogs.music.player.stream_failed"):
             self.vc.finish_naturally()  # dies at once: restarted
             await self.until(lambda: self.vc.play_calls == 2)
             self.vc.finish_naturally()  # dies again: counted, next track
@@ -1085,7 +1085,7 @@ class TestGuildPlayer(unittest.IsolatedAsyncioTestCase):
         a, b = make_track("a"), make_track("b")
         self.player.queue.add_many([a, b])
         await self.player.ensure_playing()
-        with patch("cogs.music.stream_failed") as demote:
+        with patch("cogs.music.player.stream_failed") as demote:
             self.vc.finish_naturally()
             await self.until(lambda: self.vc.play_calls == 2)
         demote.assert_called_once()
@@ -1152,8 +1152,8 @@ class TestMusicCommands(unittest.IsolatedAsyncioTestCase):
             return ResolvedQuery(self.resolved, playlist_title="Mix")
 
         patches = [
-            patch("cogs.music.resolve_stream", side_effect=lambda t: StreamInfo(url="https://x.invalid/a")),
-            patch("cogs.music.resolve_tracks", side_effect=fake_resolve_tracks),
+            patch("cogs.music.player.resolve_stream", side_effect=lambda t: StreamInfo(url="https://x.invalid/a")),
+            patch("cogs.music.cog.resolve_tracks", side_effect=fake_resolve_tracks),
             patch.object(GuildPlayer, "_build_source", lambda self_, stream, pos: object()),
             patch.object(GuildPlayer, "voice", property(lambda self_: self.vc)),
             patch.object(MusicCog, "_connect", AsyncMock(return_value=self.player)),
