@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from utils import warp
 from utils.ytdl.options import (
     _YtdlLogger,
+    _redact,
     _base_options,
     _cookie_file,
     _player_clients,
@@ -314,7 +315,7 @@ def _rotate(
             log.warning(
                 "yt-dlp failed for %s via %s in %.1fs: %s",
                 target, strategy.label, time.monotonic() - attempt_started,
-                message.splitlines()[0][:400] if message else message,
+                _redact(message.splitlines()[0][:400] if message else message),
             )
             for warning in logger.warnings[-5:]:
                 log.info("  yt-dlp said: %s", warning)
@@ -356,7 +357,7 @@ def warm_up() -> Optional[Strategy]:
     try:
         _run_with_rotation(_PROBE_VIDEO, _configure_stream, check=_require_audio)
     except ExtractionError as exc:
-        log.warning("YouTube warm-up failed with every client group: %s", exc)
+        log.warning("YouTube warm-up failed with every client group: %s", _redact(exc))
         return None
     fastest: Optional[Tuple[float, Strategy]] = None
     for strategy in strategies():

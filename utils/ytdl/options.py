@@ -11,11 +11,59 @@ import os
 import shutil
 import sysconfig
 import tempfile
-from typing import Any, Dict, List, Optional
+from contextvars import ContextVar
+from typing import Any, Dict, List, Optional, Tuple
 
 from utils import warp
 
 log = logging.getLogger("debt-collector.music.ytdl.options")
+
+# The guild a lookup is running for. asyncio.to_thread copies the context into its worker
+# thread, so log lines from yt-dlp/resolver code get tagged with it (and are only shown in
+# that server's `/errors music`). Unset means process-wide diagnostics.
+LOG_GUILD: ContextVar[Optional[int]] = ContextVar("music_log_guild", default=None)
+
+# Render's build step installs Deno under /opt/render/project/.deno/bin, but that folder is
+# not on the PATH of the running service. yt-dlp looks runtimes up by bare name, so without
+# this it silently runs with no JavaScript runtime, can't solve YouTube's challenges, and the
+# stream URLs it hands back can be refused or throttled (the bot "plays" but nothing is heard).
+_RUNTIME_DIRS: Tuple[str, ...] = (
+    "/opt/render/project/.deno/bin",
+    "~/.deno/bin",
+    "~/.bun/bin",
+)
+
+
+def _extend_path() -> List[str]:
+    """Put the usual Deno/Bun install folders on PATH. Returns the folders it added."""
+    candidates: List[str] = []
+    install: Optional[str] = os.getenv("DENO_INSTALL")
+    if install:
+        candidates.append(os.path.join(install, "bin"))
+    candidates.extend(os.path.expanduser(p) for p in _RUNTIME_DIRS)
+
+    entries: List[str] = [e for e in os.environ.get("PATH", "").split(os.pathsep) if e]
+    added: List[str] = []
+    for directory in candidates:
+        if os.path.isdir(directory) and directory not in entries and directory not in added:
+            added.append(directory)
+    if added:
+        os.environ["PATH"] = os.pathsep.join(added + entries)
+    return added
+
+
+PATH_ADDITIONS: List[str] = _extend_path()
+
+
+def _redact(text: Any) -> str:
+    """Log-safe yt-dlp text. A malformed cookies file makes CPython/yt-dlp echo the offending
+    row (a live session cookie) in its error, and /errors music is readable by server admins,
+    so anything cookie-related or tab-separated is replaced by a generic note."""
+    message: str = str(text)
+    lowered: str = message.lower()
+    if "cookie" in lowered or "\t" in message or "set-cookie" in lowered:
+        return "cookie-related problem (details hidden; check YTDL_COOKIES_FILE is a valid Netscape cookies.txt)"
+    return message[:500]
 
 
 @functools.lru_cache(maxsize=1)
@@ -54,12 +102,12 @@ class _YtdlLogger:
         pass
 
     def warning(self, message: str) -> None:
-        log.debug("yt-dlp: %s", message)
+        log.debug("yt-dlp: %s", _redact(message))
         if len(self.warnings) < 20:
-            self.warnings.append(message)
+            self.warnings.append(_redact(message))
 
     def error(self, message: str) -> None:
-        log.debug("yt-dlp: %s", message)
+        log.warning("yt-dlp: %s", _redact(message))
 
 
 @functools.lru_cache(maxsize=1)
@@ -70,8 +118,14 @@ def _js_runtimes() -> Dict[str, Dict[str, Any]]:
     Python, which isn't always on PATH.
     """
     runtimes: Dict[str, Dict[str, Any]] = {"deno": {}}
-    runtimes.update({name: {} for name in ("node", "bun") if shutil.which(name)})
-    found: List[str] = [name for name in ("deno", "node", "bun") if _runtime_installed(name)]
+    found: List[str] = []
+    scripts: str = sysconfig.get_path("scripts") or ""
+    for name in ("deno", "node", "bun"):
+        # Passed by full path, so it works even when the runtime's folder isn't on PATH.
+        path: Optional[str] = shutil.which(name) or (shutil.which(name, path=scripts) if scripts else None)
+        if path:
+            runtimes[name] = {"path": path}
+            found.append(name)
     try:
         from yt_dlp.version import __version__ as ytdlp_version
     except Exception:
@@ -85,13 +139,6 @@ def _js_runtimes() -> Dict[str, Dict[str, Any]]:
             "Install requirements.txt again (it includes deno)."
         )
     return runtimes
-
-
-def _runtime_installed(name: str) -> bool:
-    if shutil.which(name):
-        return True
-    scripts: str = sysconfig.get_path("scripts") or ""
-    return bool(scripts) and shutil.which(name, path=scripts) is not None
 
 
 # yt-dlp runs deno to solve YouTube's JavaScript challenge. Uncapped, that took the
@@ -190,10 +237,10 @@ def _find_cookie_file(configured: str) -> Optional[str]:
 
 
 @functools.lru_cache(maxsize=4)
-def _writable_cookie_file(path: str) -> str:
-    """yt-dlp rewrites the cookies file, so copy a read-only one (e.g. a Render Secret File)."""
-    if os.access(path, os.W_OK):
-        return path
+def _copy_cookies(path: str, signature: Tuple[int, int, int]) -> str:
+    """Copy a read-only cookies file. `signature` is the *source's* mtime/size/inode, so a
+    replaced source is copied again (the cache is keyed on it, never on the copy that yt-dlp
+    keeps rewriting)."""
     target: str = os.path.join(tempfile.gettempdir(), "ytdl-cookies.txt")
     try:
         shutil.copyfile(path, target)
@@ -203,6 +250,20 @@ def _writable_cookie_file(path: str) -> str:
         return path
     log.info("Cookies file %s is read-only; using a writable copy at %s", path, target)
     return target
+
+
+def _writable_cookie_file(path: str) -> str:
+    """yt-dlp rewrites the cookies file, so copy a read-only one (e.g. a Render Secret File)."""
+    if os.access(path, os.W_OK):
+        return path
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return path
+    return _copy_cookies(path, (stat.st_mtime_ns, stat.st_size, stat.st_ino))
+
+
+_writable_cookie_file.cache_clear = _copy_cookies.cache_clear  # type: ignore[attr-defined]
 
 
 def _player_clients() -> List[str]:

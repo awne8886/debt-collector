@@ -25,7 +25,9 @@ from utils.music import (
     progress_bar,
 )
 from utils.ytdl import (
+    LOG_GUILD,
     ExtractionError,
+    environment_report,
     ffmpeg_executable,
     resolve_tracks,
     set_route_hooks,
@@ -51,15 +53,25 @@ from cogs.music.helpers import (
     warp_hint_is_fresh,
 )
 from cogs.music.player import GuildPlayer
+from cogs.music.trace import ExtractionBusy, MusicTrace  # noqa: F401  (ExtractionBusy re-exported)
 from cogs.music.cog_commands import MusicCommands
 
 log = logging.getLogger("debt-collector.music.cog")
+# Parent of every music logger (player, cog, ytdl.*): the MusicTrace handler sits here.
+music_log = logging.getLogger("debt-collector.music")
 
 
 class MusicCog(MusicCommands, commands.Cog, name="Music"):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot: commands.Bot = bot
         self.players: Dict[int, GuildPlayer] = {}
+        # One yt-dlp extraction at a time: each spins up a JS runtime (Deno), which together with
+        # ffmpeg is what could push a 512 MB Render instance over its memory limit.
+        self.extract_lock: asyncio.Lock = asyncio.Lock()
+        self.trace: MusicTrace = MusicTrace(self)
+        music_log.addHandler(self.trace)  # feeds `/errors music`
+        if music_log.level == logging.NOTSET or music_log.level > logging.INFO:
+            music_log.setLevel(logging.INFO)  # the play path logs at INFO; make sure it isn't filtered out
         self.pcm: bool = opus_available()
         if not self.pcm:
             log.warning(
@@ -118,6 +130,10 @@ class MusicCog(MusicCommands, commands.Cog, name="Music"):
             warm_up()
 
     async def cog_load(self) -> None:
+        """Log the facts that decide whether audio can work (shows in Render logs and /errors music)."""
+        log.info("music: libopus loaded=%s -> %s path", self.pcm, "PCM" if self.pcm else "Opus passthrough")
+        for level, line in await asyncio.to_thread(environment_report):
+            log.log(level, "music env: %s", line)
         # Find a YouTube client group that works from this host before anyone asks,
         # so the first /play doesn't wait through the failing ones.
         warm: bool = os.getenv("MUSIC_WARMUP", "1").strip().lower() not in ("0", "false", "off", "no")
@@ -125,6 +141,7 @@ class MusicCog(MusicCommands, commands.Cog, name="Music"):
             self._warm_up_task = asyncio.create_task(asyncio.to_thread(self.boot_youtube, warm))
 
     async def cog_unload(self) -> None:
+        music_log.removeHandler(self.trace)
         if self._warm_up_task is not None:
             self._warm_up_task.cancel()
         if self._meta is not None:
@@ -137,12 +154,61 @@ class MusicCog(MusicCommands, commands.Cog, name="Music"):
 
     # -- plumbing --------------------------------------------------------- #
 
-    def record_error(self, where: str, error: BaseException, guild: Optional[discord.Guild]) -> None:
+    def record_error(self, where: str, error: Any, guild: Optional[discord.Guild]) -> None:
         recorder = getattr(self.bot, "log_error", None)
         if recorder is None:
             return
         with contextlib.suppress(Exception):
             recorder(where, error, guild=guild)
+
+    async def extract(self, guild_id: Optional[int], func: Any, *args: Any) -> Any:
+        """Run a blocking yt-dlp call in a worker thread, one at a time.
+
+        The lock is released when the *worker* finishes, not when the caller gives up: a timeout
+        abandons the wait (asyncio.TimeoutError) but the thread keeps running, and letting the
+        next extraction start meanwhile would break the one-at-a-time memory guarantee.
+
+        One RESOLVE_TIMEOUT deadline covers waiting for the lock *and* the extraction itself, so a
+        stuck worker can't leave other servers (or this server's skip/stop) waiting forever."""
+        LOG_GUILD.set(guild_id)  # tags the worker's log lines with this server
+        loop = asyncio.get_running_loop()
+        deadline: float = loop.time() + RESOLVE_TIMEOUT
+        if self.extract_lock.locked():
+            log.info("extract: waiting for another extraction to finish")
+        try:
+            await asyncio.wait_for(self.extract_lock.acquire(), RESOLVE_TIMEOUT)
+        except asyncio.TimeoutError:
+            log.warning("extract: gave up waiting %.0fs for another extraction to finish", RESOLVE_TIMEOUT)
+            raise ExtractionBusy() from None
+        remaining: float = deadline - loop.time()
+        if remaining <= 0:  # the wait used the whole budget; don't start work nobody is waiting for
+            self.extract_lock.release()
+            raise ExtractionBusy()
+        try:
+            worker: "asyncio.Future[Any]" = asyncio.ensure_future(asyncio.to_thread(func, *args))
+        except BaseException:
+            self.extract_lock.release()
+            raise
+
+        def _finished(done: "asyncio.Future[Any]") -> None:
+            self.extract_lock.release()
+            if not done.cancelled():
+                done.exception()  # mark retrieved: a caller that timed out never awaits it
+
+        worker.add_done_callback(_finished)
+        return await asyncio.wait_for(asyncio.shield(worker), remaining)
+
+    def record_threadsafe(self, where: str, message: str, guild_id: Optional[int]) -> None:
+        """Feed /errors from any thread (ffmpeg's stderr reader, yt-dlp worker, logging)."""
+
+        def _record() -> None:
+            guild = self.bot.get_guild(guild_id) if guild_id else None
+            self.record_error(where, message, guild)
+
+        try:
+            self.bot.loop.call_soon_threadsafe(_record)
+        except Exception:  # loop closed or not running (shutdown): nothing useful left to do
+            pass
 
     def get_player(self, guild: discord.Guild) -> GuildPlayer:
         player = self.players.get(guild.id)
@@ -313,15 +379,17 @@ class MusicCog(MusicCommands, commands.Cog, name="Music"):
         if len(player.queue) >= player.queue.max_size and not front:
             raise MusicError(f"The queue is full ({player.queue.max_size} tracks).")
 
+        player.log.info("command: play query=%.80r front=%s user=%s", query, front, ctx.author.id)
         async with ctx.typing():
             try:
-                resolved = await asyncio.wait_for(
-                    asyncio.to_thread(resolve_tracks, parsed, ctx.author.id, ctx.author.display_name),
-                    RESOLVE_TIMEOUT,
+                resolved = await self.extract(
+                    ctx.guild.id, resolve_tracks, parsed, ctx.author.id, ctx.author.display_name
                 )
             except ExtractionError as exc:
+                player.log.warning("command: lookup failed: %s", exc)
                 raise MusicError(str(exc)) from None
             except asyncio.TimeoutError:
+                player.log.error("command: lookup timed out after %.0fs", RESOLVE_TIMEOUT)
                 raise MusicError("YouTube took too long to respond. Try again in a moment.") from None
             except Exception as exc:
                 log.exception("resolve_tracks failed for %r", query)

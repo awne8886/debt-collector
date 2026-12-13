@@ -27,6 +27,8 @@ IDLE_TIMEOUT: float = 180.0  # leave this long after the queue runs dry
 ALONE_TIMEOUT: float = 120.0  # leave this long after everyone else has left
 # The client rotation stops starting new attempts after its budget; leave room for the last one.
 RESOLVE_TIMEOUT: float = ATTEMPT_BUDGET_SECONDS + 45.0
+STALL_CHECK_SECONDS: float = 6.0  # no audio from ffmpeg this long after play() = stalled stream
+DAVE_READY_TIMEOUT: float = 5.0  # wait this long for voice end-to-end encryption to be ready
 INSTANT_FAILURE_SECONDS: float = 3.0  # a track that ends sooner than this "died"
 MIN_TRACK_FOR_FAILURE_CHECK: int = 10  # ...but only judge tracks at least this long
 MAX_QUICK_FAILURES: int = 3

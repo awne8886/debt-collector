@@ -7,12 +7,16 @@ probe (diagnostics: every client group from this host). Depends on routing.
 import logging
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from utils.music import (
+    YOUTUBE_HOSTS,
     ParsedQuery,
     QueryKind,
     Track,
 )
+from utils.ytdl.diagnostics import memory_snapshot
+from utils.ytdl.options import _redact
 from utils.ytdl.models import (
     ExtractionError,
     MAX_PLAYLIST_ITEMS,
@@ -114,8 +118,21 @@ def _cached_stream(url: str) -> Optional["StreamInfo"]:
 
 def _to_stream(info: Dict[str, Any]) -> "StreamInfo":
     url: Optional[str] = _stream_url(info)
+    log.info("stream: url_empty=%s", not url)
     if not url:
+        log.error("stream: no direct audio URL (formats missing)")
         raise ExtractionError("YouTube gave me no playable audio for that video.")
+    parsed = urlparse(url)
+    host: str = (parsed.hostname or "").lower()
+    # A watch-page URL here means yt-dlp didn't resolve a media format, so ffmpeg would get HTML.
+    if parsed.scheme not in ("http", "https") or host in YOUTUBE_HOSTS:
+        log.error("stream: got %s://%s instead of a direct audio URL", parsed.scheme, host)
+        raise ExtractionError("YouTube gave me no playable audio for that video.")
+    log.info(
+        "stream: host=%s format_id=%s ext=%s protocol=%s acodec=%s abr=%s live=%s",
+        host, info.get("format_id"), info.get("ext"), info.get("protocol"),
+        info.get("acodec"), info.get("abr"), bool(info.get("is_live")),
+    )
     duration = info.get("duration")
     return StreamInfo(
         url=url,
@@ -124,6 +141,7 @@ def _to_stream(info: Dict[str, Any]) -> "StreamInfo":
         is_live=bool(info.get("is_live")),
         thumbnail=info.get("thumbnail"),
         title=info.get("title"),
+        host=host,
     )
 
 
@@ -133,8 +151,10 @@ def resolve_stream(track: Track) -> StreamInfo:
     Cached URLs are used once: a seek or a volume restart asks again, so a URL that
     YouTube has since revoked can't get stuck.
     """
+    log.info("resolve_stream: %s | memory %s", track.url, memory_snapshot())
     cached: Optional[StreamInfo] = _cached_stream(track.url)
     if cached is not None:
+        log.info("resolve_stream: using the stream found while queueing")
         return cached
     return _to_stream(_run_with_rotation(track.url, _configure_stream, check=_require_audio))
 
@@ -172,7 +192,7 @@ def probe(url: str = _PROBE_VIDEO, singles: bool = True) -> List[Tuple[str, bool
             if fetched is not None:
                 detail += f" resolved, but ffmpeg couldn't fetch it: {fetched}"
         except yt_dlp.utils.DownloadError as exc:
-            detail = str(exc).replace("ERROR: ", "")[:160]
+            detail = _redact(exc).replace("ERROR: ", "")[:160]
             ok = False
         elapsed: float = time.monotonic() - started
         results.append((strategy.label, ok, elapsed, detail))

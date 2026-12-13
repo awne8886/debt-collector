@@ -7,6 +7,7 @@ state) -> resolve (resolve_tracks / resolve_stream, the stream cache, probe).
 """
 
 from utils.ytdl.options import (
+    LOG_GUILD,
     _base_options,
     _cookie_file,
     _find_cookie_file,
@@ -14,6 +15,10 @@ from utils.ytdl.options import (
     _writable_cookie_file,
     ffmpeg_executable,
     ffmpeg_input_options,
+)
+from utils.ytdl.diagnostics import (
+    environment_report,
+    memory_snapshot,
 )
 from utils.ytdl.models import (
     ExtractionError,
@@ -47,6 +52,9 @@ from utils.ytdl.resolve import (
 )
 
 __all__ = [
+    "LOG_GUILD",
+    "environment_report",
+    "memory_snapshot",
     "_base_options",
     "_cookie_file",
     "_find_cookie_file",

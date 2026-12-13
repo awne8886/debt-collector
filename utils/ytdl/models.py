@@ -34,6 +34,7 @@ class StreamInfo:
     is_live: bool = False
     thumbnail: Optional[str] = None
     title: Optional[str] = None
+    host: Optional[str] = None  # for logs only; the full URL carries signed tokens
 
 
 @dataclass
