@@ -1,4 +1,4 @@
-"""Each core.* and features.* module imports on its own, in a fresh interpreter."""
+"""Each core.*, features.*, cogs.* and utils.* module imports on its own, in a fresh interpreter."""
 
 import glob
 import os
@@ -8,7 +8,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PACKAGES = ("core", "features")
+PACKAGES = ("core", "features", "cogs", "utils")
 
 
 def _modules():
