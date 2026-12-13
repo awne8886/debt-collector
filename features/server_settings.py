@@ -198,8 +198,11 @@ async def import_cmd(
         )
 
     if merge:
+        # strict: merging into a failed read would write the defaults back over
+        # every stored section (personas included). A PyMongoError reaches the
+        # global handler, which tells the user to retry.
         current: Dict[str, Any] = copy.deepcopy(
-            await bot.settings.fetch_settings(ctx.guild.id)
+            await bot.settings.fetch_settings(ctx.guild.id, strict=True)
         )
         merged: Dict[str, Any] = _deep_merge(current, accepted)
         merged.pop("_id", None)

@@ -31,6 +31,12 @@ log: logging.Logger = logging.getLogger("debt-collector")
 @bot.event
 async def on_ready() -> None:
     log.info("Logged in as %s (ID: %s)", bot.user, bot.user.id)
+    # Load every guild's settings off the loop so the first message after a
+    # restart already has its personas. Guilds already cached are skipped.
+    bot.spawn(
+        bot.settings.warm_all([guild.id for guild in bot.guilds]),
+        name="settings-warmup",
+    )
     stray: List[str] = _uncategorised_roots()
     if stray:
         log.warning(

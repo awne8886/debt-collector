@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import functools
 import logging
 import os
 import re
@@ -90,10 +91,13 @@ class MultiTenantSettingsManager:
         self._cache_hits: int = 0
         self._cache_misses: int = 0
 
-    def get_settings(self, guild_id: int) -> Dict[str, Any]:
-        if guild_id in self._cache:
-            return self._cache[guild_id]
+    def _read(self, guild_id: int) -> Dict[str, Any]:
+        """Load one guild from Mongo and cache it. Raises PyMongoError if the read fails.
 
+        A missing document is a real answer (the guild has default settings) and is
+        cached. A failed read is not: it is logged, never cached, and retried on the
+        next access, so a cold Atlas can't make a guild look like it has no settings.
+        """
         settings: Dict[str, Any] = copy.deepcopy(DEFAULT_SETTINGS)
         settings["guildid"] = str(guild_id)
         try:
@@ -101,8 +105,13 @@ class MultiTenantSettingsManager:
                 {"guildid": str(guild_id)}
             )
         except PyMongoError as exc:
-            log.error("Mongo read failed for guild %s: %s", guild_id, exc)
-            return settings
+            log.warning(
+                "Settings read failed for guild %s; not caching, will retry on next "
+                "access: %s",
+                guild_id,
+                exc,
+            )
+            raise
 
         if doc is not None:
             doc.pop("_id", None)
@@ -111,51 +120,103 @@ class MultiTenantSettingsManager:
         self._cache[guild_id] = settings
         return settings
 
+    def get_settings(self, guild_id: int, *, strict: bool = False) -> Dict[str, Any]:
+        """A guild's settings. On a failed read: re-raise with strict, else an
+        uncached defaults copy (never cached, never written back)."""
+        if guild_id in self._cache:
+            return self._cache[guild_id]
+        try:
+            return self._read(guild_id)
+        except PyMongoError:
+            if strict:
+                raise
+            settings: Dict[str, Any] = copy.deepcopy(DEFAULT_SETTINGS)
+            settings["guildid"] = str(guild_id)
+            return settings
+
+    def is_loaded(self, guild_id: int) -> bool:
+        """True when the guild's real settings are in the cache."""
+        return guild_id in self._cache
+
     def update_settings(self, guild_id: int, payload: Dict[str, Any]) -> bool:
-        current: Dict[str, Any] = self.get_settings(guild_id)
-        current.update(copy.deepcopy(payload))
-        current["guildid"] = str(guild_id)
-        self._cache[guild_id] = current
+        # Only a loaded guild's cache is updated in place. An unloaded guild is
+        # written with $set alone and loaded fresh on its next read: building the
+        # cache from defaults here would hide every other stored field.
+        current: Optional[Dict[str, Any]] = self._cache.get(guild_id)
+        if current is not None:
+            current.update(copy.deepcopy(payload))
+            current["guildid"] = str(guild_id)
         try:
             self._collection.update_one(
                 {"guildid": str(guild_id)},
                 {"$set": {**payload, "guildid": str(guild_id)}},
                 upsert=True,
             )
-            return True
         except PyMongoError as exc:
             log.error("Mongo upsert failed for guild %s: %s", guild_id, exc)
             self.evict_cache(guild_id)
             return False
+        if current is None:
+            self.evict_cache(guild_id)  # a read that raced this write may be stale
+        return True
 
     def update_fields(self, guild_id: int, fields: Dict[str, Any]) -> bool:
         """Write individual (optionally dotted) fields without replacing whole subdocuments."""
-        current: Dict[str, Any] = self.get_settings(guild_id)
-        for path, value in fields.items():
-            node: Dict[str, Any] = current
-            parts: List[str] = path.split(".")
-            for part in parts[:-1]:
-                nxt = node.get(part)
-                if not isinstance(nxt, dict):
-                    nxt = {}
-                    node[part] = nxt
-                node = nxt
-            node[parts[-1]] = copy.deepcopy(value)
-        self._cache[guild_id] = current
+        current: Optional[Dict[str, Any]] = self._cache.get(guild_id)
+        if current is not None:
+            for path, value in fields.items():
+                node: Dict[str, Any] = current
+                parts: List[str] = path.split(".")
+                for part in parts[:-1]:
+                    nxt = node.get(part)
+                    if not isinstance(nxt, dict):
+                        nxt = {}
+                        node[part] = nxt
+                    node = nxt
+                node[parts[-1]] = copy.deepcopy(value)
         try:
             self._collection.update_one(
                 {"guildid": str(guild_id)},
                 {"$set": {**fields, "guildid": str(guild_id)}},
                 upsert=True,
             )
-            return True
         except PyMongoError as exc:
             log.error("Mongo field update failed for guild %s: %s", guild_id, exc)
             self.evict_cache(guild_id)
             return False
+        if current is None:
+            self.evict_cache(guild_id)  # a read that raced this write may be stale
+        return True
+
+    def remove_fields(self, guild_id: int, paths: List[str]) -> bool:
+        """$unset individual (dotted) fields, e.g. one member's persona."""
+        current: Optional[Dict[str, Any]] = self._cache.get(guild_id)
+        if current is not None:
+            for path in paths:
+                node: Any = current
+                parts: List[str] = path.split(".")
+                for part in parts[:-1]:
+                    node = node.get(part) if isinstance(node, dict) else None
+                if isinstance(node, dict):
+                    node.pop(parts[-1], None)
+        try:
+            self._collection.update_one(
+                {"guildid": str(guild_id)},
+                {"$unset": {path: "" for path in paths}},
+            )
+        except PyMongoError as exc:
+            log.error("Mongo field removal failed for guild %s: %s", guild_id, exc)
+            self.evict_cache(guild_id)
+            return False
+        if current is None:
+            self.evict_cache(guild_id)
+        return True
 
     async def push_fields(self, guild_id: int, fields: Dict[str, Any]) -> bool:
         return await asyncio.to_thread(self.update_fields, guild_id, fields)
+
+    async def drop_fields(self, guild_id: int, paths: List[str]) -> bool:
+        return await asyncio.to_thread(self.remove_fields, guild_id, paths)
 
     def get_meta(self, key: str) -> Optional[Any]:
         try:
@@ -204,10 +265,33 @@ class MultiTenantSettingsManager:
     def evict_cache(self, guild_id: int) -> None:
         self._cache.pop(guild_id, None)
 
-    async def fetch_settings(self, guild_id: int) -> Dict[str, Any]:
+    async def fetch_settings(
+        self, guild_id: int, *, strict: bool = False
+    ) -> Dict[str, Any]:
+        """Off-loop get_settings. With strict, a failed read raises PyMongoError."""
         if guild_id in self._cache:
             return self._cache[guild_id]
-        return await asyncio.to_thread(self.get_settings, guild_id)
+        return await asyncio.to_thread(
+            functools.partial(self.get_settings, guild_id, strict=strict)
+        )
+
+    async def warm_all(self, guild_ids: List[int]) -> int:
+        """Load every listed guild off the loop, one at a time. Returns how many loaded.
+
+        Run once the bot is ready so the first message after a restart already has
+        its guild's settings (personas included). Failures are logged and skipped.
+        """
+        loaded: int = 0
+        for guild_id in guild_ids:
+            if guild_id in self._cache:
+                loaded += 1
+                continue
+            try:
+                await asyncio.to_thread(self._read, guild_id)
+                loaded += 1
+            except PyMongoError:
+                pass  # _read logged it; the guild loads on its next access
+        return loaded
 
     async def push_settings(self, guild_id: int, payload: Dict[str, Any]) -> bool:
         return await asyncio.to_thread(self.update_settings, guild_id, payload)
@@ -236,9 +320,9 @@ class MultiTenantSettingsManager:
 
     async def _warm(self, guild_id: int) -> None:
         try:
-            await asyncio.to_thread(self.get_settings, guild_id)
-        except PyMongoError as exc:
-            log.error("Settings warm-up failed for guild %s: %s", guild_id, exc)
+            await asyncio.to_thread(self._read, guild_id)
+        except PyMongoError:
+            pass  # _read logged it and cached nothing; the next access retries
         finally:
             self._warming.discard(guild_id)
 

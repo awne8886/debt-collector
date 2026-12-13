@@ -13,16 +13,19 @@ import unittest
 from typing import List, Set
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# main.py and every module split out of it (core/, features/).
+# main.py and every module split out of it (core/, features/, cogs/), including
+# subpackages, so splitting a module into a package can't drop it from the scan.
 SOURCES = [os.path.join(ROOT, "main.py")] + sorted(
-    glob.glob(os.path.join(ROOT, "core", "*.py"))
-    + glob.glob(os.path.join(ROOT, "features", "*.py"))
+    glob.glob(os.path.join(ROOT, "core", "**", "*.py"), recursive=True)
+    + glob.glob(os.path.join(ROOT, "features", "**", "*.py"), recursive=True)
+    + glob.glob(os.path.join(ROOT, "cogs", "**", "*.py"), recursive=True)
 )
 
 BLOCKING_SETTINGS_METHODS = {
     "get_settings",
     "update_settings",
     "update_fields",
+    "remove_fields",
     "get_meta",
     "set_meta",
 }

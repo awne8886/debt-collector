@@ -358,19 +358,68 @@ The bot runs a small keep-alive web server on `$PORT`, so Render's health checks
 
 ## 🗂️ Project layout
 
-```
-debt-collector/
-├── main.py            # Entry point: the bot, commands, help, /errors, /diagnose
-├── bot.py             # Smaller standalone variant (not used by the Render start command)
-├── cogs/
-│   └── music.py       # Music cog: queue, voice, playback, ffmpeg wiring, logging
-├── utils/
-│   ├── music.py       # Query parsing, queue, playback clock, formatting
-│   ├── ytdl.py        # yt-dlp / ffmpeg helpers, PATH fix-ups, diagnostics
-│   └── pagination.py  # Shared paginator UI
-├── tests/             # Unit tests
-└── requirements.txt
-```
+`main.py` only imports modules, in a fixed order: importing `core.bot` creates the bot,
+and importing each `features.*` package registers its commands, listeners, loops and
+views (`core/registry.py` collects the loops and views; `setup_hook` starts them in
+that order). `features.pipeline` comes last because it overrides `on_message`. A
+feature that is a package imports its submodules from its `__init__.py` in the same
+order the code used to have, and loggers are children of `debt-collector`
+(`debt-collector.ai.handler`, `debt-collector.music.player`, ...), so a log line names
+the module that wrote it. Dependencies point one way: `utils` -> `core` ->
+`features` / `cogs`.
+
+| Path | What it owns |
+| --- | --- |
+| `main.py` | The ordered import list, then `core.runner.run()` |
+| `core/bot.py` | `DebtCollectorBot`, the `bot` / `settings_manager` singletons, `setup_hook`, the AI history flush, clean `close()` |
+| `core/settings.py` | MongoDB settings manager: per-guild cache, `fetch_settings` / `push_fields` / `drop_fields`, cache warm-up |
+| `core/config.py` | Logging setup, environment constants, superusers, `DEFAULT_SETTINGS` |
+| `core/registry.py` | `STARTUP_LOOPS`, `PERSISTENT_VIEWS`, `DYNAMIC_ITEMS` (filled on import) |
+| `core/runner.py`, `core/lifecycle.py` | Process entry, SIGTERM/SIGINT shutdown, the reconnecting gateway supervisor |
+| `core/checks.py`, `core/permissions.py` | Global rate limit / staff gate; permission predicates and superusers |
+| `core/modlog.py` | Mod-log posts, mod case records, the after-invoke mod-log hook |
+| `core/errors.py`, `core/stats.py`, `core/web.py`, `core/helpers.py` | Error recorder; runtime stats; `/` and `/health` HTTP server; shared helpers |
+| `features/ai/` | The AI chat: `config` (ai_config, models, presets), `abuse` (spam filters), `history` (channel memory + flush loop), `quota`, `prompt` (system prompt, personas, transcript), `providers` (OpenRouter / Gemini / Groq), `handler` (`_handle_ai`) |
+| `features/ai_commands/` | `/ai` group (`group`, `personas`, `tuning`, `models`, `admin`), `/ask` and `/aiopt` (`public`) |
+| `features/moderation/` | `actions` (ban/kick/timeout), `warns`, `channels` (lock/slowmode/nickname), `cases` (/case, /tempban + tempban_loop), `massban` |
+| `features/modmail/` | Tickets: `config`, `transcript`, `tickets` (panel/close views, open/close flow), `commands` (`/ticket`) |
+| `features/help/` | `catalog` (categories, summaries), `describe`, `commands` (`/help`, `/commands`) |
+| `features/counting/` | `state` (Mongo state, saves), `saves` (save button), `game` (parsing, `handle_counting`), `commands` (`/counting`) |
+| `features/automod/` | `filters` (`_handle_automod`), `commands` (`/automod`) |
+| `features/automations/` | `autoreact_rules`, `autorespond` (`_apply_guild_automations`, `/autorespond`), `autoreact` (`/autoreact`) |
+| `features/starboard/`, `features/greeter/`, `features/roles/` | Starboard (`render`, `listener`, `commands`); welcome/goodbye (`render`, `handlers`, `commands`); join role, reaction roles, role commands |
+| `features/info/`, `features/utility/`, `features/server_clone/` | `/ping` & co, `/diagnose`, `/permcheck`; snipe/echo/afk/emojis/tags/poll; server backup/clone/rollback |
+| `features/reminders.py`, `features/remindme.py` | Server reminders (`/remind`, reminder_loop); personal reminders (`/remindme`, personal_reminder_loop) |
+| `features/messagelog.py`, `features/sticky.py`, `features/purge.py`, `features/autopurge.py` | Edit/delete log and attachment cache; sticky messages; `/purge`; `/autopurge` |
+| `features/raid.py`, `features/quarantine.py`, `features/screening.py` | Raid lockdown; quarantine; join screening |
+| `features/server_settings.py`, `features/errors.py`, `features/reactions.py` | `/set` and settings export/import; command error handlers and `/errors`; reaction GIFs |
+| `features/maintenance.py`, `features/pipeline.py` | Janitor and memory-log loops; gateway events and the ordered `on_message` pipeline (imported last) |
+| `cogs/music/` | The Music cog (loaded as an extension): `helpers`, `trace` (`MusicTrace` log buffer behind `/errors music`, ffmpeg stderr capture), `player` (`GuildPlayer`: ffmpeg source, voice checks, audio watchdog), `cog_commands` (the commands, a mixin), `cog` (`MusicCog`: one-at-a-time extraction, startup report, `setup`) |
+| `utils/ytdl/` | Blocking yt-dlp helpers: `options` (yt-dlp options, PATH/Deno fix-ups, cookie handling, log redaction), `models`, `streams`, `routing` (client rotation, WARP route, warm-up), `resolve` (stream URL checks and logging), `diagnostics` (environment report, memory snapshot) |
+| `utils/warp.py` | Cloudflare WARP proxy (wireproxy). Kept as one module: its state is module globals that most functions rebind |
+| `utils/music.py`, `utils/pagination.py`, `utils/attachment_cache.py`, `utils/runtime_stats.py`, `utils/safe_math.py` | Queue/URL/timing helpers; embed paging; attachment LRU; memory and loop-lag numbers; the counting calculator |
+
+## Where to look when something breaks
+
+| Symptom | Start here | Log logger / notes |
+| --- | --- | --- |
+| AI doesn't reply | `features/ai/handler.py` (`_handle_ai`), then `features/ai/abuse.py` | `debt-collector.ai.handler`: "AI skipped a message in guild ... settings could not be loaded" means Mongo was unreachable |
+| AI ignores personas / per-user instructions | `features/ai/prompt.py` (`build_system_prompt`), `features/ai/config.py` (`ai_config`) | Personas are stored at `ai.personas.<user_id>` / `ai.channel_personas.<channel_id>`; edits in `features/ai_commands/personas.py` |
+| AI replies are empty, slow or "all providers failed" | `features/ai/providers.py` | `/ai providers`, `/ai stats` |
+| AI forgets the conversation | `features/ai/history.py`, `core/bot.py` (`ai_flush`) | `ai_history` collection, 30-day TTL |
+| Settings lost / reset, "database temporarily unreachable" | `core/settings.py` | WARNING "Settings read failed for guild ..." (not cached, retried on next access) |
+| Music won't play, skips or stops | `cogs/music/player.py`, then `utils/ytdl/routing.py` | `/errors music` (last 250 music log lines), `debt-collector.music.*`; `/diagnose` shows the YouTube/WARP route |
+| Music command errors | `cogs/music/cog_commands.py`, `cogs/music/cog.py` | |
+| YouTube "sign in / not a bot" | `utils/ytdl/routing.py`, `utils/warp.py` | See "Getting past YouTube's bot check" below |
+| Modmail tickets | `features/modmail/tickets.py` (open/close, buttons), `features/modmail/commands.py` | `debt-collector.modmail.*` |
+| Reminders don't fire | `features/reminders.py` (server), `features/remindme.py` (personal) | Both loops appear in `/diagnose` |
+| Automod false positives / misses | `features/automod/filters.py` | `/automod` status |
+| Counting | `features/counting/game.py`, `features/counting/state.py` | Save button: `features/counting/saves.py` |
+| Bans, timeouts, cases, tempbans | `features/moderation/` | `core/modlog.py` for mod-log posts |
+| `/help` missing a command | `features/help/catalog.py` (`COMMAND_CATEGORY`) | on_ready logs uncategorised commands |
+| Bot won't start, a loop isn't running | `core/runner.py`, `core/bot.py` (`setup_hook`), `core/registry.py` | `/diagnose` lists every loop; `/health` for liveness |
+| Slow bot, heartbeat warnings | `/diagnose` event-loop lag, `tests/test_no_blocking_db.py` | A synchronous Mongo call on the event loop is the usual cause |
+| Shutdown / restarts on Render | `core/lifecycle.py`, `core/bot.py` (`close`) | |
 
 ---
 
