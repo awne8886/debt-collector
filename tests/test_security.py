@@ -92,7 +92,7 @@ class TestSafeCountingParser(unittest.TestCase):
     def test_extract_only_tries_first_twelve_words(self):
         from features.counting import _extract_and_parse_number
 
-        with patch("features.counting._parse_counting_number", return_value=None) as parser:
+        with patch("features.counting.game._parse_counting_number", return_value=None) as parser:
             _extract_and_parse_number(" ".join(["x"] * 50))
         self.assertEqual(parser.call_count, 12)
         self.assertEqual(_extract_and_parse_number("5 is the number"), 5)
