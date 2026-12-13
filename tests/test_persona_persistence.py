@@ -197,8 +197,8 @@ class TestFailedReadIsNotDefaults(unittest.IsolatedAsyncioTestCase):
         loop_thread = threading.current_thread()
         self.fake_bot.user.mentioned_in.return_value = True
         with patch_bot(self.fake_bot), \
-                patch("features.ai.ai_generate_reply", side_effect=fake_generate), \
-                patch("features.ai._reply_target_is_bot", AsyncMock(return_value=(False, None))):
+                patch("features.ai.handler.ai_generate_reply", side_effect=fake_generate), \
+                patch("features.ai.handler._reply_target_is_bot", AsyncMock(return_value=(False, None))):
             await ai._handle_ai(make_message(1, "Ann", "hello bot", 1))
             self.assertEqual(prompts, [], "replied with settings that never loaded")
             self.assertNotIn(
@@ -356,8 +356,8 @@ class TestPersonasSurviveRestart(unittest.IsolatedAsyncioTestCase):
             return "ok", "openrouter"
 
         with patch_bot(fake_bot), \
-                patch("features.ai.ai_generate_reply", side_effect=fake_generate), \
-                patch("features.ai._reply_target_is_bot", AsyncMock(return_value=(False, None))):
+                patch("features.ai.handler.ai_generate_reply", side_effect=fake_generate), \
+                patch("features.ai.handler._reply_target_is_bot", AsyncMock(return_value=(False, None))):
             await ai._handle_ai(make_message(2, "Bob", "hi there bot", 11))
 
         self.assertEqual(len(prompts), 1)

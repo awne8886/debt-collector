@@ -12,12 +12,17 @@ PACKAGES = ("core", "features")
 
 
 def _modules():
+    # Recursive, so a module split into a package (features/ai/...) is still covered:
+    # the package itself and each of its submodules.
     names = []
     for package in PACKAGES:
-        for path in sorted(glob.glob(os.path.join(ROOT, package, "*.py"))):
-            stem = os.path.splitext(os.path.basename(path))[0]
-            if stem != "__init__":
-                names.append(f"{package}.{stem}")
+        pattern = os.path.join(ROOT, package, "**", "*.py")
+        for path in sorted(glob.glob(pattern, recursive=True)):
+            parts = os.path.relpath(path, ROOT)[: -len(".py")].split(os.sep)
+            if parts[-1] == "__init__":
+                parts = parts[:-1]
+            if len(parts) > 1:
+                names.append(".".join(parts))
     return names
 
 
