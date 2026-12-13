@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import random
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -308,8 +309,8 @@ class TestYtdlHelpers(unittest.TestCase):
             with open(source, "w") as handle:
                 handle.write("# Netscape HTTP Cookie File\n")
             _writable_cookie_file.cache_clear()
-            with patch("utils.ytdl.os.access", return_value=False), patch(
-                "utils.ytdl.tempfile.gettempdir", return_value=tmp
+            with patch("utils.ytdl.options.os.access", return_value=False), patch(
+                "utils.ytdl.options.tempfile.gettempdir", return_value=tmp
             ), patch.dict("os.environ", {"YTDL_COOKIES_FILE": source}, clear=True):
                 options = _base_options()
             _writable_cookie_file.cache_clear()
@@ -392,6 +393,15 @@ class TestYtdlHelpers(unittest.TestCase):
         self.assertIsNone(live.duration)
 
 
+# utils.ytdl looks _cookie_file up in each of these modules; patch them all.
+YTDL_COOKIE_FILE_SITES = ("utils.ytdl.options", "utils.ytdl.models", "utils.ytdl.routing")
+
+
+def patch_cookie_file(**kwargs):
+    """One patcher per module that looks up _cookie_file (an ExitStack-able list)."""
+    return [patch(f"{site}._cookie_file", **kwargs) for site in YTDL_COOKIE_FILE_SITES]
+
+
 class FakeYoutubeDL:
     """Stands in for yt_dlp.YoutubeDL; `behaviour` maps a client tuple to a result or error."""
 
@@ -423,23 +433,25 @@ class TestClientRotation(unittest.TestCase):
     INFO = {"id": VID, "title": "Song", "duration": 200, "url": "https://audio.example/a"}
 
     def setUp(self):
-        ytdl._preferred = None
+        ytdl.routing._preferred = None
         ytdl._stream_cache.clear()
         ytdl.set_route_hooks()
         FakeYoutubeDL.calls = []
         FakeYoutubeDL.behaviour = {}
         self.ydl_patch = patch("yt_dlp.YoutubeDL", FakeYoutubeDL)
         self.ydl_patch.start()
-        self.cookie_patch = patch("utils.ytdl._cookie_file", return_value="/tmp/cookies.txt")
-        self.cookie_patch.start()
-        self.writable_patch = patch("utils.ytdl._writable_cookie_file", side_effect=lambda p: p)
+        self.cookie_patches = patch_cookie_file(return_value="/tmp/cookies.txt")
+        for cookie_patch in self.cookie_patches:
+            cookie_patch.start()
+        self.writable_patch = patch("utils.ytdl.options._writable_cookie_file", side_effect=lambda p: p)
         self.writable_patch.start()
 
     def tearDown(self):
         self.ydl_patch.stop()
-        self.cookie_patch.stop()
+        for cookie_patch in self.cookie_patches:
+            cookie_patch.stop()
         self.writable_patch.stop()
-        ytdl._preferred = None
+        ytdl.routing._preferred = None
         ytdl._stream_cache.clear()
 
     def test_strategy_order_with_cookies(self):
@@ -522,8 +534,8 @@ class TestClientRotation(unittest.TestCase):
 
         with patch.dict("os.environ", {"YTDL_WARP": "off"}, clear=True), \
                 patch.object(FakeYoutubeDL, "extract_info", timed), \
-                patch("utils.ytdl.time.monotonic", side_effect=slow_for_cookies), \
-                patch("utils.ytdl._check_playable", return_value=None), \
+                patch("utils.ytdl.routing.time.monotonic", side_effect=slow_for_cookies), \
+                patch("utils.ytdl.routing._check_playable", return_value=None), \
                 self.assertLogs("debt-collector.music", "INFO"):
             chosen = ytdl.warm_up()
         self.assertEqual(chosen, Strategy(ytdl._JSLESS_CLIENTS, False))
@@ -737,10 +749,10 @@ class TestWarpMemory(unittest.TestCase):
 
         order = []
         cog, _ = self._cog({"since": _time.time() - 60})
-        with patch("cogs.music.warp.mode", return_value="auto"), \
-                patch("cogs.music.warp.available", return_value=True), \
-                patch("cogs.music.start_warp_early", side_effect=lambda: order.append("warp") or True), \
-                patch("cogs.music.warm_up", side_effect=lambda: order.append("warm")), \
+        with patch("cogs.music.cog.warp.mode", return_value="auto"), \
+                patch("cogs.music.cog.warp.available", return_value=True), \
+                patch("cogs.music.cog.start_warp_early", side_effect=lambda: order.append("warp") or True), \
+                patch("cogs.music.cog.warm_up", side_effect=lambda: order.append("warm")), \
                 self.assertLogs("debt-collector.music", "INFO"):
             cog.boot_youtube(True)
         self.assertEqual(order, ["warp", "warm"])
@@ -756,10 +768,10 @@ class TestWarpMemory(unittest.TestCase):
         ):
             with self.subTest(record=record, mode=mode, available=available):
                 cog, _ = self._cog(record)
-                with patch("cogs.music.warp.mode", return_value=mode), \
-                        patch("cogs.music.warp.available", return_value=available), \
-                        patch("cogs.music.start_warp_early") as early, \
-                        patch("cogs.music.warm_up") as warm:
+                with patch("cogs.music.cog.warp.mode", return_value=mode), \
+                        patch("cogs.music.cog.warp.available", return_value=available), \
+                        patch("cogs.music.cog.start_warp_early") as early, \
+                        patch("cogs.music.cog.warm_up") as warm:
                     cog.boot_youtube(True)
                 early.assert_not_called()
                 warm.assert_called_once()
@@ -768,10 +780,10 @@ class TestWarpMemory(unittest.TestCase):
         import time as _time
 
         cog, _ = self._cog({"since": _time.time()})
-        with patch("cogs.music.warp.mode", return_value="auto"), \
-                patch("cogs.music.warp.available", return_value=True), \
-                patch("cogs.music.start_warp_early", return_value=False), \
-                patch("cogs.music.warm_up") as warm, \
+        with patch("cogs.music.cog.warp.mode", return_value="auto"), \
+                patch("cogs.music.cog.warp.available", return_value=True), \
+                patch("cogs.music.cog.start_warp_early", return_value=False), \
+                patch("cogs.music.cog.warm_up") as warm, \
                 self.assertLogs("debt-collector.music", "WARNING"):
             cog.boot_youtube(True)
         warm.assert_called_once()
@@ -800,18 +812,22 @@ class TestWarpMemory(unittest.TestCase):
             (ytdl._JSLESS_CLIENTS, False): "ERROR: [youtube] x: Sign in to confirm you're not a bot",
             ((), True): dict(TestClientRotation.INFO),
         }
-        with patch("yt_dlp.YoutubeDL", FakeYoutubeDL), \
-                patch("utils.ytdl._cookie_file", return_value="/tmp/cookies.txt"), \
-                patch("utils.ytdl._writable_cookie_file", side_effect=lambda p: p), \
-                patch.dict("os.environ", {}, clear=True), \
-                patch("utils.warp.available", return_value=True), \
-                patch("utils.warp.proxy_url", return_value=None), \
-                patch("utils.warp.ensure_started", return_value=None), \
-                self.assertLogs("debt-collector.music", "INFO"):
-            ytdl._preferred = None
+        with contextlib.ExitStack() as stack:
+            for cookie_patch in patch_cookie_file(return_value="/tmp/cookies.txt"):
+                stack.enter_context(cookie_patch)
+            stack.enter_context(patch("yt_dlp.YoutubeDL", FakeYoutubeDL))
+            stack.enter_context(
+                patch("utils.ytdl.options._writable_cookie_file", side_effect=lambda p: p)
+            )
+            stack.enter_context(patch.dict("os.environ", {}, clear=True))
+            stack.enter_context(patch("utils.warp.available", return_value=True))
+            stack.enter_context(patch("utils.warp.proxy_url", return_value=None))
+            stack.enter_context(patch("utils.warp.ensure_started", return_value=None))
+            stack.enter_context(self.assertLogs("debt-collector.music", "INFO"))
+            ytdl.routing._preferred = None
             ytdl._stream_cache.clear()
             ytdl.resolve_stream(make_track("song"))
-        ytdl._preferred = None
+        ytdl.routing._preferred = None
         ytdl._stream_cache.clear()
         self.assertEqual(events, ["warp_needed", "direct_ok"])
 
@@ -962,7 +978,7 @@ class TestGuildPlayer(unittest.IsolatedAsyncioTestCase):
             return StreamInfo(url="https://example.invalid/audio", duration=track.duration)
 
         patches = [
-            patch("cogs.music.resolve_stream", side_effect=fake_resolve),
+            patch("cogs.music.player.resolve_stream", side_effect=fake_resolve),
             patch.object(GuildPlayer, "_build_source", lambda self_, stream, pos: object()),
             # `voice` normally reads guild.voice_client; point it at the fake instead.
             patch.object(GuildPlayer, "voice", property(lambda self_: self.vc)),
@@ -1055,7 +1071,7 @@ class TestGuildPlayer(unittest.IsolatedAsyncioTestCase):
         await self.player.ensure_playing()
         # Each track ends immediately (position ~0s on a 100s track), is restarted once
         # through other clients, dies again, and only then counts as a failure.
-        with patch("cogs.music.stream_failed") as demote:
+        with patch("cogs.music.player.stream_failed") as demote:
             for expected_plays in (2, 3, 4, 5, 6):
                 self.vc.finish_naturally()
                 await self.until(lambda n=expected_plays: self.vc.play_calls == n)
@@ -1070,7 +1086,7 @@ class TestGuildPlayer(unittest.IsolatedAsyncioTestCase):
     async def test_normal_length_playback_resets_the_failure_count(self):
         self.player.queue.add_many([make_track(f"t{i}") for i in range(4)])
         await self.player.ensure_playing()
-        with patch("cogs.music.stream_failed"):
+        with patch("cogs.music.player.stream_failed"):
             self.vc.finish_naturally()  # dies at once: restarted
             await self.until(lambda: self.vc.play_calls == 2)
             self.vc.finish_naturally()  # dies again: counted, next track
@@ -1085,7 +1101,7 @@ class TestGuildPlayer(unittest.IsolatedAsyncioTestCase):
         a, b = make_track("a"), make_track("b")
         self.player.queue.add_many([a, b])
         await self.player.ensure_playing()
-        with patch("cogs.music.stream_failed") as demote:
+        with patch("cogs.music.player.stream_failed") as demote:
             self.vc.finish_naturally()
             await self.until(lambda: self.vc.play_calls == 2)
         demote.assert_called_once()
@@ -1152,8 +1168,8 @@ class TestMusicCommands(unittest.IsolatedAsyncioTestCase):
             return ResolvedQuery(self.resolved, playlist_title="Mix")
 
         patches = [
-            patch("cogs.music.resolve_stream", side_effect=lambda t: StreamInfo(url="https://x.invalid/a")),
-            patch("cogs.music.resolve_tracks", side_effect=fake_resolve_tracks),
+            patch("cogs.music.player.resolve_stream", side_effect=lambda t: StreamInfo(url="https://x.invalid/a")),
+            patch("cogs.music.cog.resolve_tracks", side_effect=fake_resolve_tracks),
             patch.object(GuildPlayer, "_build_source", lambda self_, stream, pos: object()),
             patch.object(GuildPlayer, "voice", property(lambda self_: self.vc)),
             patch.object(MusicCog, "_connect", AsyncMock(return_value=self.player)),

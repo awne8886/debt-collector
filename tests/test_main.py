@@ -76,16 +76,17 @@ class TestAIRateLimitHandling(unittest.IsolatedAsyncioTestCase):
         mock_message.reply = AsyncMock()
 
         with patch_bot(MagicMock()) as mock_bot, \
-             patch("features.ai.ai_config", return_value={"enabled": True, "channels": ["789"], "probability": 100.0, "cooldown": 0, "daily_limit": 0, "provider_order": ["openrouter"], "models": {}}), \
-             patch("features.ai._get_ai_history", return_value=[{"role": "user", "author": "TestUser", "author_id": 456, "content": "hello bot"}]), \
-             patch("features.ai._reply_target_is_bot", return_value=(False, None)), \
-             patch("features.ai.ai_generate_reply", return_value=("Hello response", "openrouter")):
+             patch("features.ai.handler.ai_config", return_value={"enabled": True, "channels": ["789"], "probability": 100.0, "cooldown": 0, "daily_limit": 0, "provider_order": ["openrouter"], "models": {}}), \
+             patch("features.ai.handler._get_ai_history", return_value=[{"role": "user", "author": "TestUser", "author_id": 456, "content": "hello bot"}]), \
+             patch("features.ai.handler._reply_target_is_bot", return_value=(False, None)), \
+             patch("features.ai.handler.ai_generate_reply", return_value=("Hello response", "openrouter")):
 
             mock_bot.user = MagicMock()
             mock_bot.user.id = 999
             mock_bot.user.display_name = "BotName"
             mock_bot.user.mentioned_in.return_value = True
             mock_bot.settings.peek_settings.return_value = {"prefix": "!"}
+            mock_bot.settings.fetch_settings = AsyncMock(return_value={"prefix": "!"})
             mock_bot.ai_active_conversations = {}
             mock_bot.ai_next_fire = {}
             mock_bot.ai_locks = {}
@@ -128,14 +129,15 @@ class TestAITargeting(unittest.IsolatedAsyncioTestCase):
         mock_msg1.channel.typing.return_value = DummyTyping()
 
         with patch_bot(MagicMock()) as mock_bot, \
-             patch("features.ai.ai_config", return_value={"enabled": True, "channels": ["789"], "probability": 100.0, "cooldown": 0, "daily_limit": 0, "provider_order": ["openrouter"], "models": {}}), \
-             patch("features.ai._get_ai_history", return_value=[{"role": "user", "author": "User1", "author_id": 111, "content": "hello bot from user 1"}]), \
-             patch("features.ai._reply_target_is_bot", return_value=(False, None)), \
-             patch("features.ai.ai_generate_reply", return_value=("AI response to user 1", "openrouter")):
+             patch("features.ai.handler.ai_config", return_value={"enabled": True, "channels": ["789"], "probability": 100.0, "cooldown": 0, "daily_limit": 0, "provider_order": ["openrouter"], "models": {}}), \
+             patch("features.ai.handler._get_ai_history", return_value=[{"role": "user", "author": "User1", "author_id": 111, "content": "hello bot from user 1"}]), \
+             patch("features.ai.handler._reply_target_is_bot", return_value=(False, None)), \
+             patch("features.ai.handler.ai_generate_reply", return_value=("AI response to user 1", "openrouter")):
 
             mock_bot.user = MagicMock(id=999, display_name="BotName")
             mock_bot.user.mentioned_in.return_value = True
             mock_bot.settings.peek_settings.return_value = {"prefix": "!"}
+            mock_bot.settings.fetch_settings = AsyncMock(return_value={"prefix": "!"})
             mock_bot.ai_active_conversations = {}
             mock_bot.ai_next_fire = {}
             mock_bot.ai_locks = {}
@@ -182,11 +184,12 @@ class TestConcurrentAIMessages(unittest.IsolatedAsyncioTestCase):
         mock_msg1.channel.typing.side_effect = lambda: DelayTyping()
         mock_msg2.channel.typing.side_effect = lambda: DelayTyping()
 
-        with patch_bot(MagicMock()) as mock_bot,              patch("features.ai.ai_config", return_value={"enabled": True, "channels": ["789"], "probability": 100.0, "cooldown": 0, "daily_limit": 0, "provider_order": ["openrouter"], "models": {}}),              patch("features.ai._get_ai_history", side_effect=lambda cid: mock_bot.ai_history_buffer.get(cid, [])),              patch("features.ai._reply_target_is_bot", return_value=(False, None)),              patch("features.ai.ai_generate_reply", side_effect=[("Reply 1", "openrouter"), ("Reply 2", "openrouter")]):
+        with patch_bot(MagicMock()) as mock_bot,              patch("features.ai.handler.ai_config", return_value={"enabled": True, "channels": ["789"], "probability": 100.0, "cooldown": 0, "daily_limit": 0, "provider_order": ["openrouter"], "models": {}}),              patch("features.ai.handler._get_ai_history", side_effect=lambda cid: mock_bot.ai_history_buffer.get(cid, [])),              patch("features.ai.handler._reply_target_is_bot", return_value=(False, None)),              patch("features.ai.handler.ai_generate_reply", side_effect=[("Reply 1", "openrouter"), ("Reply 2", "openrouter")]):
 
             mock_bot.user = MagicMock(id=999, display_name="BotName")
             mock_bot.user.mentioned_in.return_value = True
             mock_bot.settings.peek_settings.return_value = {"prefix": "!"}
+            mock_bot.settings.fetch_settings = AsyncMock(return_value={"prefix": "!"})
             mock_bot.ai_active_conversations = {}
             mock_bot.ai_next_fire = {}
             mock_bot.ai_locks = {}
@@ -481,6 +484,7 @@ class TestAIPersonasAndSpeakers(unittest.IsolatedAsyncioTestCase):
         self.mock_bot.user = MagicMock(id=999, display_name="BotName")
         self.mock_bot.user.mentioned_in.return_value = True
         self.mock_bot.settings.peek_settings.return_value = {"prefix": "!"}
+        self.mock_bot.settings.fetch_settings = AsyncMock(return_value={"prefix": "!"})
         self.mock_bot.ai_active_conversations = {}
         self.mock_bot.ai_next_fire = {}
         self.mock_bot.ai_locks = {}
@@ -488,10 +492,10 @@ class TestAIPersonasAndSpeakers(unittest.IsolatedAsyncioTestCase):
         self.mock_bot.ai_repeat = {}
         self.mock_bot.ai_daily = {}
 
-        with patch("features.ai.ai_config", return_value=config), \
-             patch("features.ai._get_ai_history", side_effect=lambda cid: history), \
-             patch("features.ai._reply_target_is_bot", return_value=(False, None)), \
-             patch("features.ai.ai_generate_reply", side_effect=fake_generate):
+        with patch("features.ai.handler.ai_config", return_value=config), \
+             patch("features.ai.handler._get_ai_history", side_effect=lambda cid: history), \
+             patch("features.ai.handler._reply_target_is_bot", return_value=(False, None)), \
+             patch("features.ai.handler.ai_generate_reply", side_effect=fake_generate):
             from features.ai import _handle_ai
             await _handle_ai(message)
 
