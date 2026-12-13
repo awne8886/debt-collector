@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 import discord
 from discord.ext import tasks
+from pymongo.errors import PyMongoError
 
 from core.config import COMMAND_PREFIX, DEFAULT_SETTINGS
 from core.registry import STARTUP_LOOPS
@@ -263,8 +264,14 @@ def _ai_defaults() -> Dict[str, Any]:
 
 
 def ai_config(guild_id: int) -> Dict[str, Any]:
-    """Merged view of a guild's AI configuration, always fully populated."""
-    settings = bot.settings.get_settings(guild_id)
+    """Merged view of a guild's AI configuration, always fully populated.
+
+    Raises PyMongoError when the guild's settings can't be loaded: an unreadable
+    guild must not look like one with no personas. Async callers load the guild
+    first with `await bot.settings.fetch_settings(guild_id, strict=True)`, so this
+    is a cache hit and never blocks the event loop.
+    """
+    settings = bot.settings.get_settings(guild_id, strict=True)
     stored = settings.get("ai") or {}
     config = _ai_defaults()
     for key, value in stored.items():
@@ -288,6 +295,11 @@ async def _ai_save(guild_id: int, **fields: Any) -> bool:
     """Write individual AI fields with dotted paths so concurrent edits don't clobber."""
     payload = {f"ai.{key}": value for key, value in fields.items()}
     return await bot.settings.push_fields(guild_id, payload)
+
+
+async def _ai_unset(guild_id: int, *keys: str) -> bool:
+    """Remove individual AI fields (dotted, e.g. "personas.<user_id>") with $unset."""
+    return await bot.settings.drop_fields(guild_id, [f"ai.{key}" for key in keys])
 
 
 _LEAK_MARKERS: Tuple[str, ...] = (
@@ -968,6 +980,17 @@ async def _handle_ai(message: discord.Message) -> None:
     if trigger_message.author.bot or bot.user is None:
         return
 
+    # Load the guild off the event loop. If Mongo can't answer, skip this message
+    # rather than reply without the guild's personas; the next message retries.
+    try:
+        await bot.settings.fetch_settings(trigger_message.guild.id, strict=True)
+    except PyMongoError as exc:
+        log.warning(
+            "AI skipped a message in guild %s: its settings could not be loaded (%s).",
+            trigger_message.guild.id,
+            exc,
+        )
+        return
     config = ai_config(trigger_message.guild.id)
     if not config["enabled"]:
         return

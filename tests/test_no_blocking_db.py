@@ -23,6 +23,7 @@ BLOCKING_SETTINGS_METHODS = {
     "get_settings",
     "update_settings",
     "update_fields",
+    "remove_fields",
     "get_meta",
     "set_meta",
 }

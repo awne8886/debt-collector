@@ -25,6 +25,7 @@ from features.ai import (
     _ai_quota_spend,
     _ai_reply_leaks_prompt,
     _ai_save,
+    _ai_unset,
     _ai_word_limit,
     _clear_ai_history,
     _format_history,
@@ -44,12 +45,22 @@ log: logging.Logger = logging.getLogger("debt-collector")
 # --------------------------------------------------------------------------- #
 
 
+async def _load_ai_settings(ctx: commands.Context) -> None:
+    """Load the guild off the event loop so ai_config() is a cache hit.
+
+    Raises PyMongoError if the settings can't be read; the global command error
+    handler then tells the user to retry, and nothing is written from defaults.
+    """
+    await bot.settings.fetch_settings(ctx.guild.id, strict=True)
+
+
 async def _require_ai_admin(ctx: commands.Context) -> bool:
     if not isinstance(ctx.author, discord.Member) or not member_has_perms(
         ctx.author, manage_guild=True
     ):
         await ctx.send("❌ You need the **Manage Server** permission.", ephemeral=True)
         return False
+    await _load_ai_settings(ctx)
     return True
 
 
@@ -71,6 +82,7 @@ def _saved_suffix(saved: bool) -> str:
 async def ai_group(ctx: commands.Context):
     if ctx.invoked_subcommand is not None:
         return
+    await _load_ai_settings(ctx)
     config = ai_config(ctx.guild.id)
     channels = " ".join(f"<#{c}>" for c in config.get("channels", [])[:10]) or "none"
     await ctx.send(
@@ -276,15 +288,15 @@ async def ai_channel_persona(
     if not await _require_ai_admin(ctx):
         return
     target = channel or ctx.channel
-    config = ai_config(ctx.guild.id)
-    channel_personas = dict(config.get("channel_personas") or {})
+    # One dotted path per channel: an edit can never rewrite the other channels.
     if instruction:
-        channel_personas[str(target.id)] = instruction[:1000]
         message = f"set for {target.mention}"
+        saved = await _ai_save(
+            ctx.guild.id, **{f"channel_personas.{target.id}": instruction[:1000]}
+        )
     else:
-        channel_personas.pop(str(target.id), None)
         message = f"cleared for {target.mention}"
-    saved = await _ai_save(ctx.guild.id, channel_personas=channel_personas)
+        saved = await _ai_unset(ctx.guild.id, f"channel_personas.{target.id}")
     await ctx.send(
         f"{_saved_mark(saved)} Channel persona {message}.{_saved_suffix(saved)}",
         ephemeral=True,
@@ -307,8 +319,8 @@ async def ai_user_persona(
             "❌ This server already has 300 user personas — remove some first.",
             ephemeral=True,
         )
-    personas[str(user.id)] = instruction[:1000]
-    saved = await _ai_save(ctx.guild.id, personas=personas)
+    # One dotted path per member: an edit can never rewrite the other members.
+    saved = await _ai_save(ctx.guild.id, **{f"personas.{user.id}": instruction[:1000]})
     await ctx.send(
         f"{_saved_mark(saved)} AI behaviour set for {user.mention}.{_saved_suffix(saved)}",
         ephemeral=True,
@@ -326,8 +338,7 @@ async def ai_remove_user_persona(ctx: commands.Context, user: discord.Member):
     personas = dict(config.get("personas") or {})
     if str(user.id) not in personas:
         return await ctx.send(f"ℹ️ Nothing was set for {user.mention}.", ephemeral=True)
-    personas.pop(str(user.id), None)
-    saved = await _ai_save(ctx.guild.id, personas=personas)
+    saved = await _ai_unset(ctx.guild.id, f"personas.{user.id}")
     await ctx.send(
         f"{_saved_mark(saved)} Custom behaviour removed for {user.mention}.{_saved_suffix(saved)}",
         ephemeral=True,
@@ -711,6 +722,7 @@ async def ai_stats_cmd(ctx: commands.Context):
 @commands.guild_only()
 @commands.cooldown(1, 10.0, commands.BucketType.user)
 async def ask_cmd(ctx: commands.Context, *, prompt: str):
+    await _load_ai_settings(ctx)
     config = ai_config(ctx.guild.id)
     if not any(os.getenv(PROVIDER_KEYS[p]) for p in config["provider_order"]):
         return await ctx.send(
@@ -788,6 +800,7 @@ async def ask_cmd(ctx: commands.Context, *, prompt: str):
 async def aiopt_cmd(
     ctx: commands.Context, choice: Literal["out", "in", "status"] = "status"
 ):
+    await _load_ai_settings(ctx)
     config = ai_config(ctx.guild.id)
     optout = list(config.get("optout") or [])
     user_id = str(ctx.author.id)
